@@ -70,6 +70,8 @@ type closedEvent struct {
 	ReasonText string `json:"reasonText"` // human-readable English description
 }
 
+const maxTrackedIDs = 256
+
 // idTracker maintains the set of active (unclosed) notification IDs and keeps
 // kde-dbus-notify-ids.txt synchronized via atomic writes.
 type idTracker struct {
@@ -106,6 +108,10 @@ func newIDTracker(statusDir string, logger *config.Logger) *idTracker {
 			t.active[uint32(id)] = struct{}{}
 		}
 	}
+	if t.trimToMaxLocked() {
+		logger.Warn(fmt.Sprintf("已有IDs文件超过上限 %d，已裁剪仅保留最新活跃条目", maxTrackedIDs))
+		t.syncFileLocked(logger, 0)
+	}
 	return t
 }
 
@@ -118,7 +124,27 @@ func (t *idTracker) Add(notifyID uint32, logger *config.Logger) {
 	defer t.mu.Unlock()
 
 	t.active[notifyID] = struct{}{}
+	t.trimToMaxLocked()
 	t.syncFileLocked(logger, notifyID)
+}
+
+// trimToMaxLocked evicts the oldest (lowest) IDs when active tracking exceeds maxTrackedIDs,
+// protecting clean-notifications scripts against unbounded backlog growth if NotificationClosed
+// signals are ever missed across Plasma crashes.
+func (t *idTracker) trimToMaxLocked() bool {
+	if len(t.active) <= maxTrackedIDs {
+		return false
+	}
+	ids := make([]uint32, 0, len(t.active))
+	for id := range t.active {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	evict := len(ids) - maxTrackedIDs
+	for _, id := range ids[:evict] {
+		delete(t.active, id)
+	}
+	return true
 }
 
 // Remove deletes notifyID from the active set and updates (or removes) the IDs file.

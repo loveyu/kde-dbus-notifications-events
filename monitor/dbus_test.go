@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -253,5 +255,44 @@ func TestCloseMessageFDsClosesAttachedUnixFDs(t *testing.T) {
 	}
 	if err := syscall.Close(fd2); !errors.Is(err, syscall.EBADF) {
 		t.Fatalf("fd2 should already be closed (EBADF), got err=%v", err)
+	}
+}
+
+func TestIDTrackerCapsTrackedIDs(t *testing.T) {
+	dir := t.TempDir()
+	logger := config.NewLogger("error")
+	idsPath := filepath.Join(dir, "kde-dbus-notify-ids.txt")
+
+	// Seed an oversized legacy ids.txt (300 IDs: 1..300) and verify startup trims to newest 256.
+	var seed bytes.Buffer
+	for i := 1; i <= 300; i++ {
+		fmt.Fprintf(&seed, "%d\n", i)
+	}
+	if err := os.WriteFile(idsPath, seed.Bytes(), 0o644); err != nil {
+		t.Fatalf("write seed ids failed: %v", err)
+	}
+
+	tracker := newIDTracker(dir, logger)
+	data, err := os.ReadFile(idsPath)
+	if err != nil {
+		t.Fatalf("read trimmed ids failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != maxTrackedIDs {
+		t.Fatalf("startup trimmed count = %d, want %d", len(lines), maxTrackedIDs)
+	}
+	if lines[0] != "45" || lines[len(lines)-1] != "300" {
+		t.Fatalf("startup trimmed range = [%s..%s], want [45..300]", lines[0], lines[len(lines)-1])
+	}
+
+	// Adding one more ID must evict the oldest (45) and keep [46..301].
+	tracker.Add(301, logger)
+	data, err = os.ReadFile(idsPath)
+	if err != nil {
+		t.Fatalf("read ids after Add failed: %v", err)
+	}
+	lines = strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != maxTrackedIDs || lines[0] != "46" || lines[len(lines)-1] != "301" {
+		t.Fatalf("after Add(301) count=%d range=[%s..%s], want count=%d [46..301]", len(lines), lines[0], lines[len(lines)-1], maxTrackedIDs)
 	}
 }
