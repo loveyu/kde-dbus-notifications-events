@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -71,7 +72,10 @@ func main() {
 	// --once mode: single listen cycle, no timers.
 	if cfg.Once {
 		logger.Info("单次模式: 捕获一个信号后退出")
+		var wg sync.WaitGroup
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			if err := monitor.Run(rootCtx, cfg, logger); err != nil && rootCtx.Err() == nil {
 				logger.Error(fmt.Sprintf("监听错误: %v", err))
 			}
@@ -80,8 +84,10 @@ func main() {
 		select {
 		case sig := <-osSig:
 			logger.Info(fmt.Sprintf("收到信号 %v，退出", sig))
+			rootCancel()
 		case <-rootCtx.Done():
 		}
+		wg.Wait()
 		return
 	}
 
@@ -93,7 +99,10 @@ func main() {
 		maxTimerChan = t.C
 	}
 
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			cycleCtx, cycleCancel := context.WithTimeout(rootCtx, relistenPeriod)
 			logger.Info("启动D-Bus监听周期")
@@ -121,6 +130,7 @@ func main() {
 		logger.Info(fmt.Sprintf("收到信号 %v，优雅退出", sig))
 	}
 	rootCancel()
+	wg.Wait()
 }
 
 // isKDEEnvironment returns true when XDG_CURRENT_DESKTOP contains "KDE"

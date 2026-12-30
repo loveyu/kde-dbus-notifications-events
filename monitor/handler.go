@@ -1,10 +1,17 @@
 package monitor
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/loveyu/kde-dbus-notifications-events/config"
 )
@@ -63,6 +70,101 @@ type closedEvent struct {
 	ReasonText string `json:"reasonText"` // human-readable English description
 }
 
+// idTracker maintains the set of active (unclosed) notification IDs and keeps
+// kde-dbus-notify-ids.txt synchronized via atomic writes.
+type idTracker struct {
+	mu      sync.Mutex
+	idsPath string
+	active  map[uint32]struct{}
+}
+
+// newIDTracker initializes an idTracker by loading any existing IDs from disk so
+// active notifications survive monitor restarts or 1-hour re-listen cycles.
+func newIDTracker(statusDir string, logger *config.Logger) *idTracker {
+	t := &idTracker{
+		idsPath: filepath.Join(statusDir, "kde-dbus-notify-ids.txt"),
+		active:  make(map[uint32]struct{}),
+	}
+
+	f, err := os.Open(t.idsPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logger.Warn(fmt.Sprintf("读取已有IDs文件失败: %v", err))
+		}
+		return t
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		id, err := strconv.ParseUint(line, 10, 32)
+		if err == nil && id > 0 {
+			t.active[uint32(id)] = struct{}{}
+		}
+	}
+	return t
+}
+
+// Add records notifyID as active and atomically rewrites the IDs file.
+func (t *idTracker) Add(notifyID uint32, logger *config.Logger) {
+	if t == nil || notifyID == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.active[notifyID] = struct{}{}
+	t.syncFileLocked(logger, notifyID)
+}
+
+// Remove deletes notifyID from the active set and updates (or removes) the IDs file.
+// Unknown IDs (such as synthetic CloseNotification probes) are ignored without disk I/O.
+func (t *idTracker) Remove(notifyID uint32, logger *config.Logger) {
+	if t == nil || notifyID == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if _, ok := t.active[notifyID]; !ok {
+		return
+	}
+	delete(t.active, notifyID)
+	t.syncFileLocked(logger, notifyID)
+}
+
+func (t *idTracker) syncFileLocked(logger *config.Logger, notifyID uint32) {
+	if len(t.active) == 0 {
+		if err := os.Remove(t.idsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Error(fmt.Sprintf("删除空IDs文件失败: %v", err))
+		} else {
+			logger.Debug(fmt.Sprintf("活跃通知已清空，移除IDs文件: %s", t.idsPath))
+		}
+		return
+	}
+
+	ids := make([]uint32, 0, len(t.active))
+	for id := range t.active {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+
+	var buf bytes.Buffer
+	for _, id := range ids {
+		fmt.Fprintf(&buf, "%d\n", id)
+	}
+
+	if err := writeFileAtomic(buf.Bytes(), t.idsPath, 0o644); err != nil {
+		logger.Error(fmt.Sprintf("写入IDs文件失败 %s: %v", t.idsPath, err))
+		return
+	}
+	logger.Debug(fmt.Sprintf("更新活跃通知IDs文件: %s (count=%d, notifyId=%d)", t.idsPath, len(ids), notifyID))
+}
+
 // closeReasonText maps a NotificationClosed reason code to a short description.
 func closeReasonText(reason uint32) string {
 	switch reason {
@@ -103,7 +205,7 @@ func handleActionInvoked(notifyID uint32, actionKey string, ts float64, cfg *con
 	writeJSON(ev, path, notifyID, logger)
 }
 
-func handleNotificationClosed(notifyID, reason uint32, ts float64, cfg *config.Config, logger *config.Logger) {
+func handleNotificationClosed(notifyID, reason uint32, ts float64, cfg *config.Config, logger *config.Logger, tracker *idTracker) {
 	ev := closedEvent{
 		NotifyID:   notifyID,
 		Timestamp:  ts,
@@ -114,9 +216,10 @@ func handleNotificationClosed(notifyID, reason uint32, ts float64, cfg *config.C
 	logger.Info(fmt.Sprintf("信号捕获: member=NotificationClosed, notifyId=%d, reason=%d(%s)",
 		notifyID, reason, ev.ReasonText))
 	writeJSON(ev, path, notifyID, logger)
+	tracker.Remove(notifyID, logger)
 }
 
-func handleNotifyCreated(notifyID uint32, ts float64, ci callInfo, cfg *config.Config, logger *config.Logger) {
+func handleNotifyCreated(notifyID uint32, ts float64, ci callInfo, cfg *config.Config, logger *config.Logger, tracker *idTracker) {
 	ev := createdEvent{
 		NotifyID:      notifyID,
 		AppName:       ci.appName,
@@ -133,25 +236,7 @@ func handleNotifyCreated(notifyID uint32, ts float64, ci callInfo, cfg *config.C
 	logger.Info(fmt.Sprintf("通知创建: notifyId=%d, app=%q, summary=%q, actions=%d个",
 		notifyID, ci.appName, ci.summary, len(ev.Actions)))
 	writeJSON(ev, path, notifyID, logger)
-	appendNotifyID(notifyID, cfg, logger)
-}
-
-// appendNotifyID appends the notification ID as "${id}\n" to the ids file.
-// The file is opened, written, and closed each time so external deletion is handled gracefully.
-func appendNotifyID(notifyID uint32, cfg *config.Config, logger *config.Logger) {
-	idsPath := filepath.Join(cfg.StatusDir, "kde-dbus-notify-ids.txt")
-	f, err := os.OpenFile(idsPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		logger.Error(fmt.Sprintf("打开IDs文件失败: %v", err))
-		return
-	}
-	_, writeErr := fmt.Fprintf(f, "%d\n", notifyID)
-	_ = f.Close()
-	if writeErr != nil {
-		logger.Error(fmt.Sprintf("写入IDs文件失败: %v", writeErr))
-	} else {
-		logger.Debug(fmt.Sprintf("追加通知ID到文件: %s (notifyId=%d)", idsPath, notifyID))
-	}
+	tracker.Add(notifyID, logger)
 }
 
 // writeJSON atomically writes v as JSON to path (tmp file + rename).
@@ -162,26 +247,41 @@ func writeJSON(v any, path string, notifyID uint32, logger *config.Logger) {
 		return
 	}
 
+	if err := writeFileAtomic(data, path, 0o600); err != nil {
+		logger.Error(fmt.Sprintf("写入状态文件失败 %s: %v", path, err))
+		return
+	}
+	logger.Debug(fmt.Sprintf("写入状态文件: %s (notifyId=%d)", path, notifyID))
+}
+
+// writeFileAtomic writes data to a temporary file in the same directory and renames it into place.
+func writeFileAtomic(data []byte, path string, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".kde-notify-*.tmp")
 	if err != nil {
-		logger.Error(fmt.Sprintf("创建临时文件失败: %v", err))
-		return
+		return fmt.Errorf("创建临时文件失败: %w", err)
 	}
 	tmpPath := tmp.Name()
 
 	_, writeErr := tmp.Write(data)
-	_ = tmp.Close()
+	closeErr := tmp.Close()
 	if writeErr != nil {
-		logger.Error(fmt.Sprintf("写入临时文件失败: %v", writeErr))
 		_ = os.Remove(tmpPath)
-		return
+		return fmt.Errorf("写入临时文件失败: %w", writeErr)
 	}
-
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("关闭临时文件失败: %w", closeErr)
+	}
+	if perm != 0o600 {
+		if err := os.Chmod(tmpPath, perm); err != nil {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("设置临时文件权限失败: %w", err)
+		}
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		logger.Error(fmt.Sprintf("写入状态文件失败 %s: %v", path, err))
 		_ = os.Remove(tmpPath)
-		return
+		return err
 	}
-	logger.Debug(fmt.Sprintf("写入状态文件: %s (notifyId=%d)", path, notifyID))
+	return nil
 }
